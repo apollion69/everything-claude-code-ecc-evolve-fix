@@ -791,28 +791,52 @@ def cmd_evolve(args) -> int:
     high_conf = [i for i in instincts if i.get('confidence', 0) >= 0.8]
     print(f"High confidence instincts (>=80%): {len(high_conf)}")
 
-    # Find clusters (instincts with similar triggers)
+    # Find clusters using two complementary signals:
+    #   1) id-prefix (first dash-separated token) — primary signal, because authors
+    #      encode topic in the ID (`ansible-*`, `zabbix-*`, `duplicate-*`, ...).
+    #   2) normalized trigger text — secondary signal, catches shared triggers that
+    #      don't share an id-prefix.
+    # Both feed the same skill_candidates list, deduped by the set of contained ids.
+    prefix_clusters = defaultdict(list)
     trigger_clusters = defaultdict(list)
     for inst in instincts:
+        iid = inst.get('id', '') or ''
+        prefix = iid.split('-', 1)[0] if '-' in iid else ''
+        if prefix:
+            prefix_clusters[prefix].append(inst)
+
         trigger = inst.get('trigger', '')
-        # Normalize trigger
         trigger_key = trigger.lower()
         for keyword in ['when', 'creating', 'writing', 'adding', 'implementing', 'testing']:
             trigger_key = trigger_key.replace(keyword, '').strip()
         trigger_clusters[trigger_key].append(inst)
 
-    # Find clusters with 2+ instincts (good skill candidates)
     skill_candidates = []
-    for trigger, cluster in trigger_clusters.items():
-        if len(cluster) >= 2:
-            avg_conf = sum(i.get('confidence', 0.5) for i in cluster) / len(cluster)
-            skill_candidates.append({
-                'trigger': trigger,
-                'instincts': cluster,
-                'avg_confidence': avg_conf,
-                'domains': list(set(i.get('domain', 'general') for i in cluster)),
-                'scopes': list(set(i.get('scope', 'project') for i in cluster)),
-            })
+    seen_member_sets = set()
+
+    def _add_cluster(label: str, members: list, source: str) -> None:
+        if len(members) < 2:
+            return
+        key = frozenset((m.get('id') or '') for m in members)
+        if key in seen_member_sets:
+            return
+        seen_member_sets.add(key)
+        avg_conf = sum(m.get('confidence', 0.5) for m in members) / len(members)
+        skill_candidates.append({
+            'trigger': label,
+            'instincts': members,
+            'avg_confidence': avg_conf,
+            'domains': list(set(m.get('domain', 'general') for m in members)),
+            'scopes': list(set(m.get('scope', 'project') for m in members)),
+            'source': source,
+        })
+
+    # id-prefix clusters first — they give readable labels like 'ansible', 'zabbix'
+    for prefix, members in prefix_clusters.items():
+        _add_cluster(prefix, members, 'id-prefix')
+    # trigger clusters add anything id-prefix missed (empty label → '(trigger)' for readability)
+    for trigger, members in trigger_clusters.items():
+        _add_cluster(trigger or '(empty-trigger)', members, 'trigger')
 
     # Sort by cluster size and confidence
     skill_candidates.sort(key=lambda x: (-len(x['instincts']), -x['avg_confidence']))
